@@ -1,0 +1,757 @@
+<!DOCTYPE html>
+<html lang="id">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Flashcard Pro - Multi Deck</title>
+
+    <!-- Tailwind CSS (Styling) -->
+    <script src="https://cdn.tailwindcss.com"></script>
+
+    <!-- Lucide Icons -->
+    <script src="https://unpkg.com/lucide@latest"></script>
+
+    <!-- Custom Styles untuk Animasi Flip -->
+    <style>
+      @import url("https://fonts.googleapis.com/css2?family=Inter:wght@400;500;700;800&family=JetBrains+Mono:wght@400&display=swap");
+
+      body {
+        font-family: "Inter", sans-serif;
+        -webkit-tap-highlight-color: transparent;
+      }
+
+      /* 3D Flip Styles */
+      .perspective-1000 {
+        perspective: 1000px;
+      }
+      .transform-style-3d {
+        transform-style: preserve-3d;
+      }
+      .backface-hidden {
+        -webkit-backface-visibility: hidden;
+        backface-visibility: hidden;
+      }
+      .rotate-y-180 {
+        transform: rotateY(180deg);
+      }
+      .rotate-y-0 {
+        transform: rotateY(0deg);
+      }
+
+      /* Smooth Transitions */
+      .transition-transform-slow {
+        transition: transform 0.6s cubic-bezier(0.4, 0, 0.2, 1);
+      }
+
+      /* Animation Fade In */
+      @keyframes fadeIn {
+        from {
+          opacity: 0;
+          transform: translateY(10px);
+        }
+        to {
+          opacity: 1;
+          transform: translateY(0);
+        }
+      }
+      .animate-fade-in {
+        animation: fadeIn 0.4s ease-out forwards;
+      }
+
+      /* Scrollbar Styling */
+      ::-webkit-scrollbar {
+        width: 6px;
+      }
+      ::-webkit-scrollbar-track {
+        background: transparent;
+      }
+      ::-webkit-scrollbar-thumb {
+        background: #cbd5e1;
+        border-radius: 3px;
+      }
+      ::-webkit-scrollbar-thumb:hover {
+        background: #94a3b8;
+      }
+    </style>
+  </head>
+  <body
+    class="bg-white text-gray-900 min-h-screen selection:bg-indigo-100 selection:text-indigo-700"
+  >
+    <div
+      id="app"
+      class="container mx-auto p-4 max-w-2xl min-h-screen flex flex-col"
+    >
+      <!-- Content will be injected here by JavaScript -->
+    </div>
+
+    <script>
+      // --- KONFIGURASI DEFAULT ---
+      const DEFAULT_CSV =
+        "https://docs.google.com/spreadsheets/d/e/2PACX-1vQaf_o1kD1RwczmOBng5NEx0o0xGN_WmJTay8Vk4yZ8dh0UEZaCoxAqpPse4WpGVE_SbYzA9EQgvqwB/pub?gid=0&single=true&output=csv";
+
+      const DEFAULT_CONFIG = {
+        // Struktur baru: Array of Decks
+        decks: [
+          { id: "default", title: "Demo: Bahasa Inggris", url: DEFAULT_CSV },
+        ],
+        activeDeckId: "default",
+        maxNewCards: 10,
+        intervals: {
+          hard: 2,
+          good: 3,
+          easy: 5,
+        },
+      };
+
+      // --- STATE MANAJEMEN ---
+      let state = {
+        mode: "loading",
+        cards: [],
+        studyQueue: [],
+        currentCard: null,
+        isFlipped: false,
+        stats: { new: 0, learning: 0, review: 0 },
+        error: null,
+        config: DEFAULT_CONFIG,
+      };
+
+      // --- UTILITIES ---
+
+      function parseCSV(text) {
+        const rows = [];
+        let currentRow = [];
+        let currentCell = "";
+        let inQuotes = false;
+
+        for (let i = 0; i < text.length; i++) {
+          const char = text[i];
+          const nextChar = text[i + 1];
+
+          if (char === '"') {
+            if (inQuotes && nextChar === '"') {
+              currentCell += '"';
+              i++;
+            } else {
+              inQuotes = !inQuotes;
+            }
+          } else if (char === "," && !inQuotes) {
+            currentRow.push(currentCell.trim());
+            currentCell = "";
+          } else if ((char === "\r" || char === "\n") && !inQuotes) {
+            if (char === "\r" && nextChar === "\n") i++;
+            currentRow.push(currentCell.trim());
+            if (currentRow.length > 0) rows.push(currentRow);
+            currentRow = [];
+            currentCell = "";
+          } else {
+            currentCell += char;
+          }
+        }
+        if (currentCell) currentRow.push(currentCell.trim());
+        if (currentRow.length > 0) rows.push(currentRow);
+        return rows;
+      }
+
+      function calculateNextReview(card, quality) {
+        let newInterval, newRepetition, newEfactor;
+        const intervals = state.config.intervals;
+
+        if (quality === 0) {
+          // LUPA
+          newRepetition = 0;
+          newInterval = 1;
+          newEfactor = card.efactor || 2.5;
+        } else {
+          newEfactor =
+            (card.efactor || 2.5) +
+            (0.1 - (5 - quality) * (0.08 + (5 - quality) * 0.02));
+          if (newEfactor < 1.3) newEfactor = 1.3;
+          newRepetition = (card.repetition || 0) + 1;
+
+          if (newRepetition === 1) {
+            if (quality === 3) newInterval = parseInt(intervals.hard);
+            else if (quality === 4) newInterval = parseInt(intervals.good);
+            else newInterval = parseInt(intervals.easy);
+          } else {
+            newInterval = Math.round((card.interval || 1) * newEfactor);
+          }
+        }
+
+        const nextReviewDate = new Date();
+        nextReviewDate.setDate(nextReviewDate.getDate() + newInterval);
+        nextReviewDate.setHours(0, 0, 0, 0);
+
+        return {
+          ...card,
+          interval: newInterval,
+          repetition: newRepetition,
+          efactor: newEfactor,
+          dueDate: nextReviewDate.getTime(),
+          lastReviewed: Date.now(),
+        };
+      }
+
+      // --- CORE FUNCTIONS ---
+
+      function init() {
+        // Cek Config versi baru (v6)
+        const savedConfig = localStorage.getItem("flashcard_config_v6");
+
+        if (savedConfig) {
+          state.config = { ...DEFAULT_CONFIG, ...JSON.parse(savedConfig) };
+        } else {
+          // Migrasi dari versi lama (v3 - yang Anda upload)
+          const oldConfigV3 = localStorage.getItem("flashcard_config_v3");
+          if (oldConfigV3) {
+            const parsed = JSON.parse(oldConfigV3);
+            state.config = {
+              ...DEFAULT_CONFIG,
+              decks: [
+                {
+                  id: "migrated",
+                  title: "Materi Utama (Lama)",
+                  url: parsed.csvUrl || DEFAULT_CSV,
+                },
+              ],
+              activeDeckId: "migrated",
+              intervals: parsed.intervals || DEFAULT_CONFIG.intervals,
+              maxNewCards: parsed.maxNewCards || DEFAULT_CONFIG.maxNewCards,
+            };
+            saveConfig();
+          }
+        }
+        fetchData();
+      }
+
+      function saveConfig() {
+        localStorage.setItem(
+          "flashcard_config_v6",
+          JSON.stringify(state.config)
+        );
+      }
+
+      function getActiveDeck() {
+        return (
+          state.config.decks.find((d) => d.id === state.config.activeDeckId) ||
+          state.config.decks[0]
+        );
+      }
+
+      function switchDeck(deckId) {
+        state.config.activeDeckId = deckId;
+        saveConfig();
+        fetchData(); // Reload data dengan deck baru
+      }
+
+      async function fetchData() {
+        updateUI("loading");
+        try {
+          const activeDeck = getActiveDeck();
+          if (!activeDeck)
+            throw new Error("Belum ada materi. Silakan tambah di pengaturan.");
+
+          const response = await fetch(activeDeck.url);
+          if (!response.ok) throw new Error("Gagal akses URL. Cek Link Sheet.");
+
+          const text = await response.text();
+          const rows = parseCSV(text);
+
+          if (rows.length < 2)
+            throw new Error("Data CSV kosong atau format salah.");
+
+          // Key unik berdasarkan URL agar progress tidak tertukar
+          const storageKey = `fsrs_progress_${btoa(activeDeck.url).slice(
+            0,
+            15
+          )}`;
+          const savedProgress = JSON.parse(
+            localStorage.getItem(storageKey) || "{}"
+          );
+
+          const dataRows = rows.slice(1);
+
+          state.cards = dataRows
+            .map((row, index) => {
+              const front = row[0] || "";
+              const back = row[1] || "...";
+              if (!front) return null;
+
+              const progress = savedProgress[front] || {};
+              return {
+                id: index,
+                front: front,
+                back: back,
+                interval: progress.interval || 0,
+                repetition: progress.repetition || 0,
+                efactor: progress.efactor || 2.5,
+                dueDate: progress.dueDate || 0,
+                lastReviewed: progress.lastReviewed || null,
+              };
+            })
+            .filter(Boolean);
+
+          analyzeDeck();
+          updateUI("dashboard");
+        } catch (err) {
+          state.error = err.message;
+          updateUI("error");
+        }
+      }
+
+      function analyzeDeck() {
+        const now = new Date().setHours(0, 0, 0, 0);
+        state.stats = { new: 0, review: 0, learning: 0 };
+
+        state.cards.forEach((card) => {
+          if (!card.lastReviewed) state.stats.new++;
+          else if (card.dueDate <= now) state.stats.review++;
+          else state.stats.learning++;
+        });
+      }
+
+      function startSession() {
+        const now = new Date().setHours(0, 0, 0, 0);
+        const dueCards = state.cards.filter(
+          (c) => c.lastReviewed && c.dueDate <= now
+        );
+        const newCards = state.cards.filter((c) => !c.lastReviewed);
+
+        const limit = parseInt(state.config.maxNewCards) || 10;
+        const sessionQueue = [...dueCards, ...newCards.slice(0, limit)];
+
+        if (sessionQueue.length === 0) {
+          alert("Tidak ada kartu untuk dipelajari hari ini!");
+          return;
+        }
+
+        state.studyQueue = sessionQueue;
+        state.currentCard = sessionQueue[0];
+        state.isFlipped = false;
+        updateUI("study");
+      }
+
+      function processAnswer(quality) {
+        const updatedCard = calculateNextReview(state.currentCard, quality);
+        const activeDeck = getActiveDeck();
+
+        // Update Memory
+        state.cards = state.cards.map((c) =>
+          c.front === updatedCard.front ? updatedCard : c
+        );
+
+        // Update Persistence
+        const storageKey = `fsrs_progress_${btoa(activeDeck.url).slice(0, 15)}`;
+        const progressMap = JSON.parse(
+          localStorage.getItem(storageKey) || "{}"
+        );
+
+        progressMap[updatedCard.front] = {
+          interval: updatedCard.interval,
+          repetition: updatedCard.repetition,
+          efactor: updatedCard.efactor,
+          dueDate: updatedCard.dueDate,
+          lastReviewed: updatedCard.lastReviewed,
+        };
+        localStorage.setItem(storageKey, JSON.stringify(progressMap));
+
+        // Queue Logic
+        const nextQueue = state.studyQueue.slice(1);
+        if (quality === 0) nextQueue.push(state.currentCard);
+
+        if (nextQueue.length > 0) {
+          state.studyQueue = nextQueue;
+          state.currentCard = nextQueue[0];
+          state.isFlipped = false;
+          renderStudy();
+        } else {
+          analyzeDeck();
+          updateUI("dashboard");
+        }
+      }
+
+      // --- SETTINGS (ADD/REMOVE DECK) ---
+      function addDeck(title, url) {
+        if (!title || !url) return alert("Mohon isi Judul dan URL");
+        state.config.decks.push({ id: Date.now().toString(), title, url });
+        saveConfig();
+        updateUI("settings"); // Refresh list di settings
+      }
+
+      function removeDeck(id) {
+        if (state.config.decks.length <= 1)
+          return alert("Minimal harus ada satu materi.");
+        if (!confirm("Hapus materi ini?")) return;
+        state.config.decks = state.config.decks.filter((d) => d.id !== id);
+
+        if (state.config.activeDeckId === id) {
+          state.config.activeDeckId = state.config.decks[0].id;
+        }
+        saveConfig();
+        updateUI("settings");
+      }
+
+      // --- RENDERING UI ---
+
+      function updateUI(mode) {
+        state.mode = mode;
+        const app = document.getElementById("app");
+        app.innerHTML = "";
+
+        if (mode === "loading") renderLoading(app);
+        else if (mode === "error") renderError(app);
+        else if (mode === "dashboard") renderDashboard(app);
+        else if (mode === "study") renderStudy(app);
+        else if (mode === "settings") renderSettings(app);
+
+        lucide.createIcons();
+      }
+
+      function renderLoading(container) {
+        container.innerHTML = `
+                <div class="flex flex-col items-center justify-center flex-1">
+                    <div class="animate-spin rounded-full h-12 w-12 border-4 border-indigo-100 border-t-indigo-600 mb-4"></div>
+                    <p class="text-gray-400 font-medium animate-pulse">Menyiapkan Materi...</p>
+                </div>`;
+      }
+
+      function renderError(container) {
+        container.innerHTML = `
+                <div class="flex flex-col items-center justify-center flex-1 text-center px-4">
+                    <i data-lucide="alert-circle" class="w-12 h-12 text-red-500 mb-4"></i>
+                    <h2 class="text-xl font-bold text-gray-800 mb-2">Gagal Memuat</h2>
+                    <p class="text-gray-500 mb-6 text-sm">${state.error}</p>
+                    <button onclick="updateUI('settings')" class="px-6 py-3 bg-indigo-600 text-white rounded-xl font-bold hover:bg-indigo-700 shadow-lg">Cek Pengaturan</button>
+                </div>`;
+      }
+
+      function renderDashboard(container) {
+        const activeDeck = getActiveDeck();
+        const hasCards = state.stats.review > 0 || state.stats.new > 0;
+        const btnClass = hasCards
+          ? "bg-indigo-600 text-white hover:bg-indigo-700 shadow-indigo-200"
+          : "bg-gray-100 text-gray-400 cursor-not-allowed";
+
+        // Generate List Materi Lain untuk Quick Switch
+        const deckListHTML = state.config.decks
+          .map((deck) => {
+            const isActive = deck.id === state.config.activeDeckId;
+            const activeClass = isActive
+              ? "border-indigo-500 bg-indigo-50 ring-1 ring-indigo-500"
+              : "border-gray-200 hover:border-indigo-300 hover:bg-gray-50";
+            const activeIcon = isActive
+              ? '<i data-lucide="check-circle" class="w-4 h-4 text-indigo-600"></i>'
+              : '<i data-lucide="circle" class="w-4 h-4 text-gray-300"></i>';
+
+            return `
+                    <div onclick="switchDeck('${
+                      deck.id
+                    }')" class="cursor-pointer p-3 rounded-xl border flex items-center justify-between transition-all ${activeClass} mb-2">
+                        <div class="flex items-center gap-3 overflow-hidden">
+                            ${activeIcon}
+                            <div class="truncate">
+                                <p class="text-sm font-bold text-gray-800 truncate">${
+                                  deck.title
+                                }</p>
+                                ${
+                                  isActive
+                                    ? '<p class="text-[10px] text-indigo-500 font-semibold">Sedang Aktif</p>'
+                                    : ""
+                                }
+                            </div>
+                        </div>
+                    </div>
+                `;
+          })
+          .join("");
+
+        container.innerHTML = `
+                <div class="flex flex-col items-center justify-center flex-1 animate-fade-in w-full pb-8">
+                    <div class="text-center mb-6">
+                        <div class="inline-block p-4 rounded-2xl bg-indigo-600 text-white mb-4 shadow-xl shadow-indigo-200">
+                            <i data-lucide="book-open" class="w-10 h-10"></i>
+                        </div>
+                        <h1 class="text-3xl font-bold text-gray-800 tracking-tight">Flashcard Pro</h1>
+                        <p class="text-gray-500 mt-2 text-sm">${
+                          activeDeck.title
+                        }</p>
+                    </div>
+
+                    <div class="grid grid-cols-3 gap-4 w-full mb-8">
+                        <div class="bg-blue-50 p-4 rounded-2xl border border-blue-100 text-center">
+                            <div class="text-3xl font-bold text-blue-600 mb-1">${
+                              state.stats.new
+                            }</div>
+                            <div class="text-xs font-bold text-blue-400 uppercase tracking-widest">Baru</div>
+                        </div>
+                        <div class="bg-red-50 p-4 rounded-2xl border border-red-100 text-center relative overflow-hidden">
+                            ${
+                              state.stats.review > 0
+                                ? '<div class="absolute top-2 right-2 w-2 h-2 bg-red-500 rounded-full animate-ping"></div>'
+                                : ""
+                            }
+                            <div class="text-3xl font-bold text-red-600 mb-1">${
+                              state.stats.review
+                            }</div>
+                            <div class="text-xs font-bold text-red-400 uppercase tracking-widest">Review</div>
+                        </div>
+                        <div class="bg-green-50 p-4 rounded-2xl border border-green-100 text-center">
+                            <div class="text-3xl font-bold text-green-600 mb-1">${
+                              state.stats.learning
+                            }</div>
+                            <div class="text-xs font-bold text-green-400 uppercase tracking-widest">Hafal</div>
+                        </div>
+                    </div>
+
+                    <button onclick="startSession()" ${
+                      !hasCards ? "disabled" : ""
+                    } 
+                        class="w-full py-4 rounded-xl font-bold text-lg shadow-xl flex items-center justify-center gap-3 transition-all transform active:scale-95 ${btnClass}">
+                        ${
+                          hasCards
+                            ? 'Mulai Belajar <i data-lucide="arrow-right"></i>'
+                            : 'Selesai Hari Ini <i data-lucide="check-circle-2"></i>'
+                        }
+                    </button>
+
+                    <!-- DAFTAR MATERI (FITUR BARU) -->
+                    <div class="w-full mt-10">
+                        <h3 class="text-xs font-bold text-gray-400 uppercase tracking-widest mb-3 px-1">Pilih Materi Belajar</h3>
+                        <div class="max-h-60 overflow-y-auto pr-1">
+                            ${deckListHTML}
+                        </div>
+                    </div>
+
+                    <div class="mt-8 w-full border-t pt-6 border-gray-100">
+                        <button onclick="updateUI('settings')" class="w-full py-3 px-4 rounded-xl text-gray-500 hover:text-indigo-600 hover:bg-indigo-50 flex items-center justify-center gap-2 transition-colors font-medium text-sm">
+                            <i data-lucide="settings" class="w-4 h-4"></i> Pengaturan & Tambah Data
+                        </button>
+                    </div>
+                </div>
+            `;
+      }
+
+      function renderStudy(container) {
+        if (!container) container = document.getElementById("app");
+        const progress =
+          ((state.cards.length - state.studyQueue.length) /
+            state.cards.length) *
+          100;
+        const intervals = state.config.intervals;
+
+        container.innerHTML = `
+                <div class="flex flex-col h-[90vh] py-2 relative w-full animate-fade-in">
+                    <!-- Top Bar -->
+                    <div class="flex items-center justify-between mb-4 px-1">
+                        <button onclick="updateUI('dashboard')" class="p-2 rounded-full hover:bg-gray-100 text-gray-500">
+                            <i data-lucide="rotate-ccw" class="w-5 h-5"></i>
+                        </button>
+                        <div class="h-2 flex-1 mx-4 bg-gray-100 rounded-full overflow-hidden">
+                            <div class="h-full bg-indigo-500 transition-all duration-500" style="width: ${progress}%"></div>
+                        </div>
+                        <span class="text-xs font-bold text-gray-400 font-mono">${
+                          state.studyQueue.length
+                        }</span>
+                    </div>
+
+                    <!-- CARD CONTAINER -->
+                    <div class="flex-1 perspective-1000 relative group my-2 cursor-pointer" onclick="flipCard()">
+                        <div id="card-inner" class="w-full h-full transition-transform-slow transform-style-3d ${
+                          state.isFlipped ? "rotate-y-180" : "rotate-y-0"
+                        }">
+                            
+                            <!-- FRONT -->
+                            <div class="absolute inset-0 backface-hidden bg-white rounded-3xl shadow-[0_8px_30px_rgb(0,0,0,0.08)] border border-gray-100 flex flex-col p-8 justify-center items-center text-center overflow-y-auto">
+                                <span class="absolute top-6 text-[10px] font-black text-indigo-300 uppercase tracking-widest">PERTANYAAN</span>
+                                <h2 class="text-2xl md:text-3xl font-bold text-gray-800 leading-snug whitespace-pre-wrap w-full">${
+                                  state.currentCard.front
+                                }</h2>
+                                <p class="absolute bottom-6 text-xs text-gray-400 font-medium animate-pulse">Ketuk kartu untuk membalik</p>
+                            </div>
+
+                            <!-- BACK -->
+                            <div class="absolute inset-0 backface-hidden bg-indigo-600 rounded-3xl shadow-[0_8px_30px_rgb(0,0,0,0.15)] text-white flex flex-col rotate-y-180 overflow-hidden">
+                                <div class="w-full h-full p-8 flex flex-col items-center overflow-y-auto ${
+                                  state.currentCard.back.length < 200
+                                    ? "justify-center"
+                                    : "justify-start pt-12"
+                                }">
+                                    <span class="text-[10px] font-black text-indigo-300 uppercase tracking-widest mb-6 flex-shrink-0">JAWABAN</span>
+                                    <div class="prose prose-invert prose-lg text-white whitespace-pre-wrap text-left w-full pb-8 leading-relaxed">
+                                        ${state.currentCard.back}
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- CONTROLS -->
+                    <div id="controls" class="mt-4 grid grid-cols-4 gap-3 transition-all duration-300 ${
+                      state.isFlipped
+                        ? "opacity-100 translate-y-0"
+                        : "opacity-0 translate-y-4 pointer-events-none"
+                    }">
+                        <button onclick="handleAnswer(event, 0)" class="flex flex-col items-center py-3 rounded-2xl bg-red-50 text-red-600 border border-red-100 active:scale-95 transition-transform">
+                            <span class="font-bold text-sm">Lupa</span>
+                            <span class="text-[10px] opacity-70 mt-1">Reset</span>
+                        </button>
+                        <button onclick="handleAnswer(event, 3)" class="flex flex-col items-center py-3 rounded-2xl bg-orange-50 text-orange-600 border border-orange-100 active:scale-95 transition-transform">
+                            <span class="font-bold text-sm">Sulit</span>
+                            <span class="text-[10px] opacity-70 mt-1">${
+                              intervals.hard
+                            } Hari</span>
+                        </button>
+                        <button onclick="handleAnswer(event, 4)" class="flex flex-col items-center py-3 rounded-2xl bg-blue-50 text-blue-600 border border-blue-100 active:scale-95 transition-transform">
+                            <span class="font-bold text-sm">Ingat</span>
+                            <span class="text-[10px] opacity-70 mt-1">${
+                              intervals.good
+                            } Hari</span>
+                        </button>
+                        <button onclick="handleAnswer(event, 5)" class="flex flex-col items-center py-3 rounded-2xl bg-green-50 text-green-600 border border-green-100 active:scale-95 transition-transform">
+                            <span class="font-bold text-sm">Mudah</span>
+                            <span class="text-[10px] opacity-70 mt-1">${
+                              intervals.easy
+                            } Hari</span>
+                        </button>
+                    </div>
+                </div>
+            `;
+        lucide.createIcons();
+      }
+
+      function renderSettings(container) {
+        // List Deck untuk dihapus/dikelola
+        const deckListHtml = state.config.decks
+          .map(
+            (deck) => `
+                <div class="flex items-center justify-between p-3 bg-gray-50 rounded-lg border border-gray-100 mb-2">
+                    <div class="flex-1 overflow-hidden pr-2">
+                        <p class="font-bold text-sm text-gray-800 truncate">${deck.title}</p>
+                        <p class="text-[10px] text-gray-400 truncate font-mono">${deck.url}</p>
+                    </div>
+                    <button onclick="removeDeck('${deck.id}')" class="p-2 text-gray-400 hover:text-red-500">
+                        <i data-lucide="trash-2" class="w-4 h-4"></i>
+                    </button>
+                </div>
+            `
+          )
+          .join("");
+
+        container.innerHTML = `
+                <div class="flex flex-col min-h-screen pb-10 animate-fade-in w-full">
+                    <div class="flex items-center gap-3 mb-8">
+                        <button onclick="updateUI('dashboard')" class="p-2 -ml-2 hover:bg-gray-100 rounded-full">
+                            <i data-lucide="arrow-left" class="w-6 h-6"></i>
+                        </button>
+                        <h2 class="text-2xl font-bold text-gray-800">Pengaturan</h2>
+                    </div>
+
+                    <div class="space-y-6">
+                        <!-- Manage Decks -->
+                        <section class="bg-white border border-gray-200 rounded-xl p-5 shadow-sm">
+                            <h3 class="text-sm font-bold text-gray-400 uppercase tracking-widest mb-4 flex items-center gap-2">
+                                <i data-lucide="list-plus" class="w-4 h-4"></i> Kelola Sumber Data
+                            </h3>
+                            <div class="mb-4 max-h-40 overflow-y-auto">${deckListHtml}</div>
+                            
+                            <div class="pt-4 border-t border-gray-100">
+                                <p class="text-xs font-semibold text-gray-600 mb-2">Tambah Baru:</p>
+                                <input type="text" id="new-deck-title" placeholder="Judul (Cth: Biologi)" class="w-full p-2 text-sm border border-gray-300 rounded-lg mb-2 outline-none focus:border-indigo-500">
+                                <input type="text" id="new-deck-url" placeholder="Link CSV Google Sheet" class="w-full p-2 text-sm font-mono border border-gray-300 rounded-lg mb-2 outline-none focus:border-indigo-500">
+                                <button onclick="handleAddDeck()" class="w-full py-2 bg-gray-800 text-white rounded-lg text-sm font-bold hover:bg-black transition-colors">
+                                    + Tambah
+                                </button>
+                            </div>
+                        </section>
+
+                        <!-- Configs -->
+                        <section class="bg-white border border-gray-200 rounded-xl p-5 shadow-sm space-y-4">
+                            <h3 class="text-sm font-bold text-gray-400 uppercase tracking-widest mb-1 flex items-center gap-2">
+                                <i data-lucide="sliders" class="w-4 h-4"></i> Konfigurasi
+                            </h3>
+                            <div class="flex items-center justify-between">
+                                <label class="text-sm font-semibold text-gray-700">Kartu Baru / Sesi</label>
+                                <div class="flex items-center gap-2">
+                                    <input type="number" id="input-max-cards" min="1" max="100" value="${state.config.maxNewCards}" 
+                                        class="w-16 p-2 text-center border-2 border-indigo-100 rounded-lg font-bold text-indigo-600 outline-none focus:border-indigo-500">
+                                </div>
+                            </div>
+                            <div class="flex justify-between border-b pb-2">
+                                <label class="text-sm font-medium text-orange-600">Sulit</label>
+                                <input type="number" id="input-hard" value="${state.config.intervals.hard}" class="w-16 p-1 text-center border rounded font-bold">
+                            </div>
+                            <div class="flex justify-between border-b pb-2">
+                                <label class="text-sm font-medium text-blue-600">Ingat</label>
+                                <input type="number" id="input-good" value="${state.config.intervals.good}" class="w-16 p-1 text-center border rounded font-bold">
+                            </div>
+                            <div class="flex justify-between">
+                                <label class="text-sm font-medium text-green-600">Mudah</label>
+                                <input type="number" id="input-easy" value="${state.config.intervals.easy}" class="w-16 p-1 text-center border rounded font-bold">
+                            </div>
+                        </section>
+
+                        <button onclick="handleSaveSettings()" class="w-full py-4 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl font-bold shadow-lg shadow-indigo-200 transition-all active:scale-95 flex items-center justify-center gap-2">
+                            <i data-lucide="save" class="w-5 h-5"></i> Simpan
+                        </button>
+                    </div>
+                </div>
+            `;
+        lucide.createIcons();
+      }
+
+      // --- EVENT HANDLERS ---
+      function flipCard() {
+        state.isFlipped = !state.isFlipped;
+        const cardInner = document.getElementById("card-inner");
+        const controls = document.getElementById("controls");
+
+        if (state.isFlipped) {
+          cardInner.classList.remove("rotate-y-0");
+          cardInner.classList.add("rotate-y-180");
+          controls.classList.remove(
+            "opacity-0",
+            "translate-y-4",
+            "pointer-events-none"
+          );
+          controls.classList.add("opacity-100", "translate-y-0");
+        } else {
+          cardInner.classList.remove("rotate-y-180");
+          cardInner.classList.add("rotate-y-0");
+          controls.classList.remove("opacity-100", "translate-y-0");
+          controls.classList.add(
+            "opacity-0",
+            "translate-y-4",
+            "pointer-events-none"
+          );
+        }
+      }
+
+      function handleAnswer(e, quality) {
+        e.stopPropagation();
+        processAnswer(quality);
+      }
+
+      function handleAddDeck() {
+        addDeck(
+          document.getElementById("new-deck-title").value,
+          document.getElementById("new-deck-url").value
+        );
+      }
+
+      function handleSaveSettings() {
+        state.config.maxNewCards =
+          document.getElementById("input-max-cards").value;
+        state.config.intervals.hard =
+          document.getElementById("input-hard").value;
+        state.config.intervals.good =
+          document.getElementById("input-good").value;
+        state.config.intervals.easy =
+          document.getElementById("input-easy").value;
+        saveConfig();
+        updateUI("dashboard");
+      }
+
+      // Start App
+      init();
+    </script>
+  </body>
+</html>
